@@ -160,10 +160,14 @@ jobs:
         run: |
           set -euo pipefail
           aab=android/app/build/outputs/bundle/release/app-release.aab
-          jarsigner -verify "$aab" | tail -n 1
+          verif=$(jarsigner -verify "$aab" 2>&1 || true)
+          grep -q 'jar verified' <<< "$verif" || { echo "$verif" | tail -n 3; echo "::error::AAB non signé ou signature invalide"; exit 1; }
+          echo "signature vérifiée"
           keytool -printcert -jarfile "$aab" | grep -E 'Owner|SHA256' | head -n 3 || true
-          unzip -l "$aab" | grep -q 'BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map' \
-            || { echo "::error::mappage R8 absent de l'AAB"; exit 1; }
+          # Mappage R8 : présent si le jeu réduit son code (minifyEnabled true) ; sinon simple avertissement
+          contenu=$(unzip -l "$aab")
+          if grep -q 'BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map' <<< "$contenu"; then echo "mappage R8 joint"
+          else echo "::warning::pas de mappage R8 dans l'AAB (minifyEnabled false ?) : les plantages ne seront pas désobfusqués"; fi
           echo "Taille : $(du -h "$aab" | cut -f1)"
           echo "chemin=$aab" >> "$GITHUB_OUTPUT"
 
