@@ -1,0 +1,194 @@
+# Workflow réutilisable (workflow_call) : construit l'AAB signé d'un jeu Capacitor d'Orbite Studio et l'envoie sur
+# Google Play par l'API Play Developer v3, sans intervention. Appelé par android-release.yml sur un tag :
+#   android-v<versionName>          → piste production, envoyé à l'examen (le tag vaut accord de Kévin)
+#   android-v<versionName>-interne  → piste de test interne, publié aux testeurs
+# Commun aux jeux Capacitor du studio (dépôt public Orbite-Studio/.github, sans aucun secret). Chaque jeu l'appelle
+# depuis son .github/workflows/android-release.yml :
+#   uses: Orbite-Studio/.github/.github/workflows/android-play.yml@main
+# Le script d'envoi (play/televerser-aab.mjs) est lu dans ce même dépôt, à la même branche (entrée « outils »).
+# Mode d'emploi : android/RELEASE.md de chaque jeu ; mise en place : skill publication-android-ci.
+name: android-play
+
+on:
+  workflow_call:
+    inputs:
+      paquet:
+        description: identifiant d'application Google Play (com.orbitestudio.<jeu>)
+        type: string
+        required: true
+      prefixe-cle:
+        description: préfixe des variables de signature lues par android/app/build.gradle (INTERLIGNE → INTERLIGNE_KEYSTORE…)
+        type: string
+        required: true
+      alias-cle:
+        description: alias de la clé d'importation dans le keystore
+        type: string
+        required: true
+      fraction:
+        description: déploiement progressif en production (ex. 0.2) ; vide = 100 %
+        type: string
+        required: false
+        default: ''
+      outils:
+        description: branche ou SHA d'Orbite-Studio/.github où lire play/televerser-aab.mjs (la même que celle du « uses »)
+        type: string
+        required: false
+        default: main
+    secrets:
+      ANDROID_KEYSTORE_B64:
+        required: true
+      ANDROID_KEYSTORE_PASSWORD:
+        required: true
+      ANDROID_KEY_PASSWORD:
+        required: true
+      PLAY_SERVICE_ACCOUNT_JSON:
+        required: true
+
+permissions: {}
+
+jobs:
+  play:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0          # pour vérifier qu'un tag de production est sur main
+          persist-credentials: false
+
+      # Script d'envoi, lu dans le dépôt commun (public) et non dans le jeu
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Orbite-Studio/.github
+          ref: ${{ inputs.outils }}
+          path: .outils-play
+          sparse-checkout: play
+          persist-credentials: false
+
+      # 1. Le tag, android/app/build.gradle et src/version.ts doivent dire la même version.
+      - name: Version et piste
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          [ "$REF_TYPE" = tag ] || { echo "::error::à lancer depuis un tag android-v<version>"; exit 1; }
+          # -essai : tout (versions, tests, droits Play, AAB signé) sauf l'envoi ; ne consomme aucun versionCode.
+          if [[ "$TAG" =~ ^android-v([0-9]+(\.[0-9]+){1,2})(-interne|-essai)?$ ]]; then
+            version="${BASH_REMATCH[1]}"
+            case "${BASH_REMATCH[3]}" in -interne) piste=internal ;; -essai) piste=essai ;; *) piste=production ;; esac
+          else
+            echo "::error::tag « $TAG » invalide : android-v1.2.3 ou android-v1.2 (production), android-v1.2.3-interne (test interne), android-v1.2.3-essai (sans envoi)"; exit 1
+          fi
+          nom=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]+"([^"]+)".*/\1/p' android/app/build.gradle)
+          code=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]+([0-9]+).*/\1/p' android/app/build.gradle)
+          web=$(sed -nE "s/^export const VERSION = '([^']+)'.*/\1/p" src/version.ts)
+          echo "tag $version ($piste), build.gradle $nom ($code), src/version.ts $web"
+          [ -n "$code" ] || { echo "::error::versionCode introuvable dans android/app/build.gradle"; exit 1; }
+          [ "$nom" = "$version" ] || { echo "::error::versionName ($nom) ≠ tag ($version) : android/app/build.gradle"; exit 1; }
+          [ "$web" = "$version" ] || { echo "::error::VERSION ($web) ≠ tag ($version) : src/version.ts"; exit 1; }
+          notes="android/notes/$version.txt"
+          if [ ! -s "$notes" ]; then
+            if [ "$piste" = production ]; then echo "::error::notes de version absentes : $notes"; exit 1; fi
+            notes=''
+          fi
+          if [ "$piste" = production ]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+              || { echo "::error::un tag de production doit pointer sur un commit de main"; exit 1; }
+          fi
+          {
+            echo "version=$version"; echo "code=$code"; echo "piste=$piste"; echo "notes=$notes"
+          } >> "$GITHUB_OUTPUT"
+
+      # 2. Tests et build web.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Tests
+        run: |
+          npm ci
+          npm test
+
+      # Avant le build (long) : la clé Play a les droits et le versionCode est libre.
+      - name: Google Play (droits, versionCode libre)
+        env:
+          PLAY_API_CLE_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PAQUET: ${{ inputs.paquet }}
+          CODE: ${{ steps.version.outputs.code }}
+          PISTE: ${{ steps.version.outputs.piste }}
+        run: |
+          # en essai, le versionCode peut être déjà pris : seuls les droits sont vérifiés
+          if [ "$PISTE" = essai ]; then node .outils-play/play/televerser-aab.mjs --essai --paquet "$PAQUET"
+          else node .outils-play/play/televerser-aab.mjs --essai --paquet "$PAQUET" --code-min "$CODE"; fi
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - name: Build web et cap sync
+        run: npm run android:sync
+
+      # 3. AAB signé avec la clé d'importation (keystore PKCS12 décodé dans le dossier temporaire du runner, effacé à la fin).
+      - name: AAB signé (bundleRelease)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PREFIXE: ${{ inputs.prefixe-cle }}
+          ALIAS: ${{ inputs.alias-cle }}
+        run: |
+          set -euo pipefail
+          [[ "$PREFIXE" =~ ^[A-Z][A-Z0-9_]*$ ]] || { echo "::error::prefixe-cle invalide"; exit 1; }
+          keystore="$RUNNER_TEMP/upload.keystore"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$keystore"
+          export "${PREFIXE}_KEYSTORE=$keystore" "${PREFIXE}_KEYSTORE_PASSWORD=$STORE_PASSWORD" \
+                 "${PREFIXE}_KEY_PASSWORD=$KEY_PASSWORD" "${PREFIXE}_KEY_ALIAS=$ALIAS"
+          cd android
+          chmod +x gradlew
+          ./gradlew bundleRelease --no-daemon --console=plain
+
+      - name: Contrôle de l'AAB (signature, mappage R8)
+        id: aab
+        run: |
+          set -euo pipefail
+          aab=android/app/build/outputs/bundle/release/app-release.aab
+          jarsigner -verify "$aab" | tail -n 1
+          keytool -printcert -jarfile "$aab" | grep -E 'Owner|SHA256' | head -n 3 || true
+          unzip -l "$aab" | grep -q 'BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map' \
+            || { echo "::error::mappage R8 absent de l'AAB"; exit 1; }
+          echo "Taille : $(du -h "$aab" | cut -f1)"
+          echo "chemin=$aab" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: aab-${{ steps.version.outputs.version }}-${{ steps.version.outputs.code }}
+          path: ${{ steps.aab.outputs.chemin }}
+          retention-days: 30
+          if-no-files-found: error
+
+      # 4. Envoi : production → examen ; interne → testeurs ; essai → rien.
+      - name: Envoi sur Google Play
+        if: steps.version.outputs.piste != 'essai'
+        env:
+          PLAY_API_CLE_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PAQUET: ${{ inputs.paquet }}
+          AAB: ${{ steps.aab.outputs.chemin }}
+          PISTE: ${{ steps.version.outputs.piste }}
+          VERSION: ${{ steps.version.outputs.version }}
+          NOTES: ${{ steps.version.outputs.notes }}
+          FRACTION: ${{ inputs.fraction }}
+        run: |
+          set -euo pipefail
+          extra=()
+          [ -n "$NOTES" ] && extra+=(--notes-fichier "$NOTES")
+          [ -n "$FRACTION" ] && [ "$PISTE" = production ] && extra+=(--fraction "$FRACTION")
+          node .outils-play/play/televerser-aab.mjs --envoyer --paquet "$PAQUET" --aab "$AAB" --piste "$PISTE" --nom "$VERSION" "${extra[@]}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
