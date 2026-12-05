@@ -84,7 +84,8 @@ if [ ${#echecs[@]} -eq 0 ]; then
         --pct-touch 65 --pct-motion 35 --pct-trackball 0 --pct-nav 0 --pct-majornav 0 --pct-syskeys 0 \
         --pct-appswitch 0 --pct-flip 0 --pct-anyevent 0 --pct-pinchzoom 0 \
         -v 25 >> "$out/monkey.txt" 2>&1
-    grep -qE "// CRASH|NOT RESPONDING" "$out/monkey.txt" && break
+    # seuls le plantage ou l'ANR du jeu comptent (le lanceur d'Android peut ne plus répondre sur l'émulateur lent de la CI)
+    grep -qE "// (CRASH|NOT RESPONDING): $paquet " "$out/monkey.txt" && break
   done
   echo "touchers envoyés : $(grep -c 'Events injected' "$out/monkey.txt") paquets de 25 ; jeu remis au premier plan $sortis fois"
   grep -E "CRASH|NOT RESPONDING|Monkey aborted" "$out/monkey.txt" | head -n 5
@@ -93,7 +94,9 @@ if [ ${#echecs[@]} -eq 0 ]; then
   "$A" logcat -d > "$out/logcat-touchers.txt" 2>/dev/null || true
   wait $wv; r=$?; cat "$out/webview-touchers.txt"
   p=$(plantage); [ -z "$p" ] || { echo "$p"; echec "l'appli a planté pendant les touchers"; }
-  grep -qE "// CRASH|NOT RESPONDING" "$out/monkey.txt" && echec "monkey signale un plantage ou une absence de réponse"
+  grep -qE "// (CRASH|NOT RESPONDING): $paquet " "$out/monkey.txt" && echec "monkey signale un plantage ou une absence de réponse du jeu"
+  autre=$(grep -oE "// (CRASH|NOT RESPONDING): [^ ]+" "$out/monkey.txt" | grep -v "$paquet" | sort -u | paste -sd ' ')
+  [ -z "$autre" ] || echo "::warning::hors du jeu (ignoré) : $autre"
   [ -n "$(pid)" ] || echec "l'appli ne tourne plus après les touchers"
   [ $r -eq 1 ] && echec "erreur dans le jeu pendant les touchers (voir ci-dessus)"
 fi
