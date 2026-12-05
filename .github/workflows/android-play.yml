@@ -29,6 +29,11 @@ on:
         type: string
         required: false
         default: ''
+      test-appli:
+        description: test d'ouverture sur émulateur avant l'envoi (play/test-appli.sh) ; false seulement en cas d'urgence
+        type: boolean
+        required: false
+        default: true
       outils:
         description: branche ou SHA d'Orbite-Studio/.github où lire play/televerser-aab.mjs (la même que celle du « uses »)
         type: string
@@ -49,7 +54,7 @@ permissions: {}
 jobs:
   play:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -178,7 +183,45 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      # 4. Envoi : production → examen ; interne → testeurs ; essai → rien.
+      # 4. Test d'ouverture sur émulateur Android (play/test-appli.sh) : l'appli construite à partir de cet AAB est
+      #    installée, ouverte, puis reçoit 400 touchers au hasard. Plantage, erreur JS, message d'échec de démarrage
+      #    du jeu ou échec de window.__smoke() → rien n'est envoyé. Copie de test signée par une clé jetable.
+      - name: Test d'ouverture — APK de test
+        if: inputs.test-appli
+        env:
+          AAB: ${{ steps.aab.outputs.chemin }}
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/bundletool.jar"             https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum -c -
+          BUNDLETOOL_JAR="$RUNNER_TEMP/bundletool.jar" bash .outils-play/play/apk-de-test.sh "$AAB" "$RUNNER_TEMP/test-appli.apk"
+          # accélération matérielle de l'émulateur
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+
+      - name: Test d'ouverture — émulateur, ouverture et touchers
+        if: inputs.test-appli
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          PAQUET: ${{ inputs.paquet }}
+        with:
+          api-level: 35
+          target: google_apis_playstore
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash .outils-play/play/test-appli.sh "$RUNNER_TEMP/test-appli.apk" "$PAQUET" test-appli
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        if: always() && inputs.test-appli
+        with:
+          name: test-appli-${{ steps.version.outputs.version }}-${{ steps.version.outputs.code }}
+          path: test-appli/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      # 5. Envoi : production → examen ; interne → testeurs ; essai → rien.
       - name: Envoi sur Google Play
         if: steps.version.outputs.piste != 'essai'
         env:
