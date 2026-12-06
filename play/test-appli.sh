@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Test d'ouverture d'un jeu Android sur émulateur (ou téléphone relié par adb), avant tout envoi sur Google Play :
 #   bash test-appli.sh <apk de test> <paquet> <dossier des captures et journaux>
-# 1. installation neuve (source déclarée : Google Play), ouverture, 25 s d'attente ;
+# 1. émulateur au calme (charge < 3), installation neuve, ouverture, 25 s d'attente ;
 # 2. échec si l'appli a planté, ne répond pas, n'est pas au premier plan, a une erreur JS non rattrapée, affiche son
 #    message d'échec de démarrage, ou si son parcours window.__smoke() échoue (test-webview.mjs) ;
 # 3. touchers et glissés au hasard (monkey, graine fixe : même suite à chaque run), sans touches retour/accueil ni
@@ -41,8 +41,17 @@ until [ "$("$A" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 
 "$A" shell input keyevent 82 >/dev/null 2>&1 || true   # déverrouille l'écran
 "$A" shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
 
+# Attente que l'émulateur se calme (tâches de fond après le démarrage) : sinon Android peut déclarer « ne répond pas »
+# une appli qui attend simplement le processeur (vu en CI : charge 34, appli à 12 % du CPU). 3 minutes au plus.
+charge() { "$A" shell cat /proc/loadavg 2>/dev/null | cut -d' ' -f1; }
+for (( t = 0; t < 90; t++ )); do
+  c=$(charge); awk -v c="${c:-99}" 'BEGIN { exit !(c < 3) }' && break; sleep 2
+done
+echo "charge de l'émulateur avant le test : $(charge) (après $((t * 2)) s d'attente)"
+
 "$A" uninstall "$paquet" >/dev/null 2>&1 || true
-"$A" install -r -i com.android.vending "$apk" || { echec "installation impossible"; exit 1; }
+# source déclarée : Google Play (comme une vraie installation) ; sans Play Store dans l'image, installation simple
+"$A" install -r -i com.android.vending "$apk" >/dev/null 2>&1 || "$A" install -r "$apk" || { echec "installation impossible"; exit 1; }
 version=$("$A" shell dumpsys package "$paquet" | grep -m1 versionName | tr -d ' \r')
 echo "installé : $paquet $version"
 
