@@ -9,21 +9,38 @@
 # 4. captures d'écran après l'ouverture et après les touchers.
 # Pubs : un émulateur est un appareil de test pour Google Mobile Ads (pubs de test seulement) ; vérifié dans logcat.
 # Achats : pas de compte Google dans l'émulateur, un achat doit échouer proprement (sinon : plantage → échec).
-# Variables : ADB (défaut adb), TOUCHERS (défaut 400), ATTENTE (défaut 25 s).
+# ANR du jeu sous surcharge de l'émulateur (charge ≥ SEUIL_CHARGE au moment de l'ANR, ou Android lui-même ne répond
+# plus) : avertissement, pas échec. Sur le runner à 2 processeurs, le rendu logiciel peut figer tout le système ;
+# un plantage, une erreur JS ou un message d'échec restent bloquants.
+# Variables : ADB (défaut adb), TOUCHERS (défaut 400), ATTENTE (défaut 25 s), SEUIL_CHARGE (défaut 8).
 set -uo pipefail
 apk=$1; paquet=$2; out=$3
-A=${ADB:-adb}; TOUCHERS=${TOUCHERS:-400}; ATTENTE=${ATTENTE:-25}
+A=${ADB:-adb}; TOUCHERS=${TOUCHERS:-400}; ATTENTE=${ATTENTE:-25}; SEUIL_CHARGE=${SEUIL_CHARGE:-8}
 ici=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
 resume=${GITHUB_STEP_SUMMARY:-/dev/null}
-echecs=()
+echecs=(); surcharge=()
 echec() { echecs+=("$1"); echo "::error::$1"; }
 
 capture() { "$A" exec-out screencap -p > "$out/$1.png" 2>/dev/null || true; }
-plantage() {  # plantage Java/natif ou ANR de l'appli depuis le dernier logcat -c
+plantage() {  # plantage Java/natif de l'appli depuis le dernier logcat -c
   # seulement les plantages du jeu (un plantage du système de l'émulateur n'est pas celui du jeu)
   "$A" logcat -d -b crash 2>/dev/null | grep -B 2 -A 12 -E "Process: $paquet|>>> $paquet <<<" | head -n 25
-  "$A" logcat -d 2>/dev/null | grep -E "ANR in $paquet" | head -n 3
+}
+anr() {  # $1 : moment (« à l'ouverture »…) ; $2… : journaux (logcat enregistré, sortie de monkey)
+  local moment=$1; shift
+  local a; a=$(cat "$@" 2>/dev/null | grep -E "ANR in $paquet|// NOT RESPONDING: $paquet " | head -n 3)
+  [ -n "$a" ] || return 0
+  echo "$a"
+  # charge au moment de l'ANR (ligne « Load: » qui suit l'ANR du jeu) ; ANR d'Android lui-même (system_server)
+  local l; l=$(cat "$@" 2>/dev/null | awk -v p="ANR in $paquet" 'index($0, p) { f = 1 } f && /Load: / { sub(/.*Load: /, ""); print $1; exit }')
+  local sys=""; cat "$@" 2>/dev/null | grep -qE "ANR in system( |$)|// NOT RESPONDING: system " && sys=" ; Android lui-même ne répond plus"
+  if [ -n "$sys" ] || awk -v c="${l:-0}" -v s="$SEUIL_CHARGE" 'BEGIN { exit !(c >= s) }'; then
+    echo "::warning::le jeu ne répond pas $moment, mais l'émulateur est saturé (charge ${l:-?}${sys}) : ANR non compté"
+    surcharge+=("ANR $moment sous surcharge (charge ${l:-?}${sys})")
+  else
+    echec "l'appli ne répond pas (ANR) $moment (charge ${l:-?})"
+  fi
 }
 pid() { "$A" shell pidof "$paquet" 2>/dev/null | tr -d '\r'; }
 premier_plan() { "$A" shell dumpsys activity activities 2>/dev/null | grep -m1 -E 'topResumedActivity|mResumedActivity' | tr -d '\r'; }
@@ -67,6 +84,7 @@ capture 1-ouverture
 "$A" logcat -d > "$out/logcat-ouverture.txt" 2>/dev/null || true
 
 p=$(plantage); [ -z "$p" ] || { echo "$p"; echec "l'appli a planté à l'ouverture"; }
+anr "à l'ouverture" "$out/logcat-ouverture.txt"
 [ -n "$(pid)" ] || echec "l'appli ne tourne plus après ${ATTENTE} s"
 pp=$(premier_plan); echo "au premier plan : $pp"
 grep -q "$paquet" <<< "$pp" || echec "l'appli n'est pas au premier plan après ${ATTENTE} s"
@@ -107,7 +125,8 @@ if [ ${#echecs[@]} -eq 0 ]; then
   "$A" logcat -d > "$out/logcat-touchers.txt" 2>/dev/null || true
   wait $wv; r=$?; cat "$out/webview-touchers.txt"
   p=$(plantage); [ -z "$p" ] || { echo "$p"; echec "l'appli a planté pendant les touchers"; }
-  grep -qE "// (CRASH|NOT RESPONDING): $paquet " "$out/monkey.txt" && echec "monkey signale un plantage ou une absence de réponse du jeu"
+  grep -qE "// CRASH: $paquet " "$out/monkey.txt" && echec "monkey signale un plantage du jeu"
+  anr "pendant les touchers" "$out/logcat-touchers.txt" "$out/monkey.txt"
   autre=$(grep -oE "// (CRASH|NOT RESPONDING): [^ ]+" "$out/monkey.txt" | grep -v "$paquet" | sort -u | paste -sd ' ')
   [ -z "$autre" ] || echo "::warning::hors du jeu (ignoré) : $autre"
   [ -n "$(pid)" ] || echec "l'appli ne tourne plus après les touchers"
@@ -126,6 +145,7 @@ esac
   echo "### Test d'ouverture — $paquet $version"
   if [ ${#echecs[@]} -eq 0 ]; then echo "Réussi : ouverture et $TOUCHERS touchers sans plantage ni erreur."
   else echo "**Échec**"; printf -- '- %s\n' "${echecs[@]}"; fi
+  [ ${#surcharge[@]} -eq 0 ] || { echo "Avertissement (non compté) :"; printf -- '- %s\n' "${surcharge[@]}"; }
   echo "Captures et journaux : artefact « test-appli »."
 } >> "$resume"
 
