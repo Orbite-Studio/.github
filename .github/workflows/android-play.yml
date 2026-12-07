@@ -199,6 +199,15 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
 
+      # Le disque libre du runner (≈ 7,2 Go au 2026-12-07) ne suffisait plus pour la partition de données de l'émulateur après la
+      # construction : on retire des outils inutiles ici (la construction est finie, le NDK ne sert plus).
+      - name: Test d'ouverture — place disque pour l'émulateur
+        if: inputs.test-appli
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost             /opt/hostedtoolcache/CodeQL /usr/local/lib/android/sdk/ndk || true
+          df -h /
+
       - name: Test d'ouverture — émulateur, ouverture et touchers
         if: inputs.test-appli
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
@@ -212,6 +221,8 @@ jobs:
           profile: pixel_6
           cores: 4
           ram-size: 4096M
+          # partition de données réduite (le profil pixel_6 en demande ≈ 7,2 Go, plus que le disque libre)
+          disk-size: 4096M
           disable-animations: true
           emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash .outils-play/play/test-appli.sh "$RUNNER_TEMP/test-appli.apk" "$PAQUET" test-appli
