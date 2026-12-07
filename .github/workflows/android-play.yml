@@ -219,7 +219,9 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_6
-          cores: 4
+          # 2 cœurs : les runners des dépôts privés n'en ont que 2 (KVM le signale) ; 4 cœurs virtuels sur 2 réels
+          # affamaient tout Android (ANR du jeu, de system_server et du clavier en même temps)
+          cores: 2
           ram-size: 4096M
           # partition de données réduite (le profil pixel_6 en demande ≈ 7,2 Go, plus que le disque libre)
           disk-size: 4096M

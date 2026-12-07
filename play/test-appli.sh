@@ -40,6 +40,10 @@ webview() {  # $1 : nom du rapport ; $2… : options de test-webview.mjs
 until [ "$("$A" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do sleep 2; done
 "$A" shell input keyevent 82 >/dev/null 2>&1 || true   # déverrouille l'écran
 "$A" shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
+# écran réduit (720×1600 au lieu de 1080×2400, même taille en dp) : le rendu est logiciel (swiftshader) et coûte
+# au pixel ; près de 2,3 fois moins de pixels à dessiner par image, mise en page du jeu inchangée
+"$A" shell wm size 720x1600 >/dev/null 2>&1 || true
+"$A" shell wm density 280 >/dev/null 2>&1 || true
 
 # Attente que l'émulateur se calme (tâches de fond après le démarrage) : sinon Android peut déclarer « ne répond pas »
 # une appli qui attend simplement le processeur (vu en CI : charge 34, appli à 12 % du CPU). 3 minutes au plus.
